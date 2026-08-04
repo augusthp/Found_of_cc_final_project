@@ -8,3 +8,6 @@ venv/
 *.tfstate.*
 .env.env.local
 .env.local
+.env
+.env.local
+.DS_Store
