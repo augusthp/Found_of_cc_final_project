@@ -1,306 +1,345 @@
-NO_SELECTION = ("none", "none")
+"""Maintenance request API.
+
+A text-only service that lets renters open maintenance issues and lets renters
+and property managers each confirm that an issue is resolved. An issue is only
+moved to "closed" once BOTH parties have confirmed it.
+
+Storage:
+  - DynamoDB table "units"  -- the buildings/units that exist
+        partition key: building (S)
+        sort key:      unit (S)
+  - DynamoDB table "issues" -- maintenance issues
+        partition key: unit_key (S)   e.g. "breakwater#100"
+        sort key:      id (S)         a uuid4
+  - S3 bucket "issues-archive" -- a JSON snapshot of each fully closed issue,
+        written at close time and removed if the issue is reopened.
+"""
+
+import json
+import os
+import uuid
+from datetime import datetime, timezone
+
+import boto3
+from boto3.dynamodb.conditions import Attr, Key
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+
+LOCALSTACK_ENDPOINT = os.environ.get("LOCALSTACK_ENDPOINT", "http://localhost:4566")
+UNITS_TABLE = os.environ.get("UNITS_TABLE", "units")
+ISSUES_TABLE = os.environ.get("ISSUES_TABLE", "issues")
+ARCHIVE_BUCKET = os.environ.get("ARCHIVE_BUCKET", "issues-archive")
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+
+dynamodb = boto3.resource(
+    "dynamodb",
+    endpoint_url=LOCALSTACK_ENDPOINT,
+    aws_access_key_id="test",
+    aws_secret_access_key="test",
+    region_name=AWS_REGION,
+)
+units_table = dynamodb.Table(UNITS_TABLE)
+issues_table = dynamodb.Table(ISSUES_TABLE)
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=LOCALSTACK_ENDPOINT,
+    aws_access_key_id="test",
+    aws_secret_access_key="test",
+    region_name=AWS_REGION,
+)
+
+PM = "pm"
+RENTER = "renter"
+ROLES = (PM, RENTER)
+
+OPEN = "open"
+CLOSED = "closed"
+STATUSES = (OPEN, CLOSED)
+
+def error(message, code):
+    """Every failure path returns the same JSON shape."""
+    return jsonify({"error": message}), code
 
 
-buildings = {
-    "breakwater": {
-        "100": {
-            "open issues": [
-                {"issue": "leaky faucet", "renter_confirmed": False, "pm_confirmed": False},
-                {"issue": "dishwasher", "renter_confirmed": False, "pm_confirmed": False}
-            ],
-            "closed issues": ["bathroom", "door"]
-        }
-    }
-}
+def now():
+    """UTC timestamp as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
 
 
-def get_unit(user_role):
-    """Asks the user to select the unit and view open and closed issues"""
-    building_count = 0
-    if not buildings:
-        if user_role == "renter":
-            print("No Buildings listed")
-            return NO_SELECTION
-        print("No units/buildings, would you like to add a building y/n")
-        user_add_build = input("> ")
-        if user_add_build == "y":
-            add_building("none", "none", user_role)
-            return get_unit(user_role)
-        return NO_SELECTION
-    print("Building List:")
-    for items in buildings.keys():
-        print(">",items)
-        building_count += 1
-    if building_count >1:
-        while True:
-            user_building = input("Select Building: ").lower()
-            if user_building in buildings:
-                break
-            print("building not found try again")
-    else:
-        user_building = items
-    unit_count = 1
-    for items in buildings[user_building]:
-        print(">", items)
+def normalize(value):
+    """Building and unit names are case-insensitive and whitespace-trimmed."""
+    return value.strip().lower()
+
+
+def unit_key(building, unit):
+    """Builds the issues-table partition key for one unit."""
+    return f"{building}#{unit}"
+
+
+def require_role(*allowed):
+    """Reads and validates the X-User-Role header.
+
+    Returns (role, None) on success or (None, response) on failure, so callers
+    can write:  role, denied = require_role("pm")
+    """
+    role = (request.headers.get("X-User-Role") or "").strip().lower()
+    if role not in ROLES:
+        return None, error("X-User-Role header must be 'pm' or 'renter'", 401)
+    if role not in allowed:
+        return None, error(f"role '{role}' cannot perform this action", 403)
+    return role, None
+
+
+def scan_all(table, **kwargs):
+    """Scan that follows pagination instead of silently dropping later pages."""
+    items = []
     while True:
-        user_unit = input("Select Unit: ").lower()
-        if user_unit in buildings[user_building]:
-            break
-        print("unit not found try again")
-    return user_building, user_unit
+        response = table.scan(**kwargs)
+        items.extend(response["Items"])
+        if "LastEvaluatedKey" not in response:
+            return items
+        kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
 
 
-def print_open_issues(building, unit):
-    """prints just open issues"""
-    if building == "none" and unit == "none":
-        print("No buildings listed")
-        return
-    open_issues = buildings[building][unit]["open issues"]
-    print(building, "unit", unit, "open issues:")
-    issue_count = 1
-    for issue in open_issues:
-        status = []
-        if issue["renter_confirmed"]:
-            status.append("Marked close by renter")
-        if issue["pm_confirmed"]:
-            status.append("marked close by property manager")
-        status_text = f" ({', '.join(status)})" if status else ""
-        print(issue_count,":", issue["issue"] + status_text)
-        issue_count += 1
+def query_all(table, **kwargs):
+    """Query that follows pagination."""
+    items = []
+    while True:
+        response = table.query(**kwargs)
+        items.extend(response["Items"])
+        if "LastEvaluatedKey" not in response:
+            return items
+        kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
 
-def print_closed_issues(building, unit):
-    """prints just closed issues"""
-    if building == "none" and unit == "none":
-        print("No buildings listed")
-        return
-    print(building, "unit", unit, " closed issues:")
-    closed_issues = buildings[building][unit]["closed issues"]
-    issue_count = 1
-    for issues in closed_issues:
-        print(issue_count, ":", issues)
-        issue_count += 1
 
-def print_unit_issues(building, unit):
-    """Convient way to print both open and closed issues"""
-    if building == "none" and unit == "none":
-        print("No buildings listed")
-        return
-    print_open_issues(building, unit)
-    print("======================")
-    print_closed_issues(building, unit)
-    return
+def units_in_building(building):
+    """All unit records for one building. Empty list means no such building."""
+    return query_all(units_table, KeyConditionExpression=Key("building").eq(building))
 
-def add_issue(building, unit):
-    """Allows user to add an issues"""
-    new_issue = input("Enter new issue: ")
-    if new_issue == "" or new_issue == " ":
-        return
-    buildings[building][unit]["open issues"].append({
-        "issue": new_issue,
+
+def unit_exists(building, unit):
+    response = units_table.get_item(Key={"building": building, "unit": unit})
+    return "Item" in response
+
+
+def reject_unknown_params(allowed):
+    """Mirrors the query-string validation from the project 3 API."""
+    if not set(request.args.keys()).issubset(allowed):
+        unexpected = sorted(set(request.args.keys()) - set(allowed))
+        return error(f"unexpected query parameters: {', '.join(unexpected)}", 400)
+    return None
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    """Unauthenticated liveness probe for a load balancer or container check."""
+    return jsonify({"status": "ok"}), 200
+
+
+@app.route("/buildings", methods=["GET"])
+def list_buildings():
+    """Both roles may see the list of buildings."""
+    _, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    items = scan_all(units_table, ProjectionExpression="building")
+    return jsonify(sorted({item["building"] for item in items})), 200
+
+
+@app.route("/buildings", methods=["POST"])
+def create_building():
+    """PM only. Creates a building along with its first unit."""
+    _, denied = require_role(PM)
+    if denied:
+        return denied
+
+    data = request.get_json(silent=True) or {}
+    building = data.get("building")
+    unit = data.get("unit")
+    if not building or not str(building).strip():
+        return error("'building' is required", 400)
+    if not unit or not str(unit).strip():
+        return error("'unit' is required", 400)
+
+    building = normalize(str(building))
+    unit = normalize(str(unit))
+
+    if units_in_building(building):
+        return error("building already exists; add a unit to it instead", 409)
+
+    units_table.put_item(Item={"building": building, "unit": unit})
+    return jsonify({"building": building, "unit": unit}), 201
+
+
+@app.route("/buildings/<building>/units", methods=["GET"])
+def list_units(building):
+    """Both roles may list the units in a building."""
+    _, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    building = normalize(building)
+    items = units_in_building(building)
+    if not items:
+        return error("building not found", 404)
+    return jsonify(sorted(item["unit"] for item in items)), 200
+
+
+@app.route("/buildings/<building>/units", methods=["POST"])
+def create_unit(building):
+    """PM only. Adds a unit to a building that already exists."""
+    _, denied = require_role(PM)
+    if denied:
+        return denied
+
+    data = request.get_json(silent=True) or {}
+    unit = data.get("unit")
+    if not unit or not str(unit).strip():
+        return error("'unit' is required", 400)
+
+    building = normalize(building)
+    unit = normalize(str(unit))
+
+    if not units_in_building(building):
+        return error("building not found", 404)
+    if unit_exists(building, unit):
+        return error("unit already exists", 409)
+
+    units_table.put_item(Item={"building": building, "unit": unit})
+    return jsonify({"building": building, "unit": unit}), 201
+
+@app.route("/buildings/<building>/units/<unit>/issues", methods=["GET"])
+def list_issues(building, unit):
+    """Lists issues for one unit. Optional ?status=open or ?status=closed."""
+    _, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    bad_params = reject_unknown_params({"status"})
+    if bad_params:
+        return bad_params
+
+    building = normalize(building)
+    unit = normalize(unit)
+    if not unit_exists(building, unit):
+        return error("unit not found", 404)
+
+    kwargs = {"KeyConditionExpression": Key("unit_key").eq(unit_key(building, unit))}
+    status = request.args.get("status")
+    if status is not None:
+        status = normalize(status)
+        if status not in STATUSES:
+            return error("'status' must be 'open' or 'closed'", 400)
+        kwargs["FilterExpression"] = Attr("status").eq(status)
+
+    issues = query_all(issues_table, **kwargs)
+    issues.sort(key=lambda issue: issue.get("created_at", ""))
+    return jsonify(issues), 200
+
+
+@app.route("/buildings/<building>/units/<unit>/issues", methods=["POST"])
+def create_issue(building, unit):
+    """Opens a new maintenance issue. Either role may report one."""
+    role, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    data = request.get_json(silent=True) or {}
+    description = data.get("description")
+    if not description or not str(description).strip():
+        return error("'description' is required", 400)
+
+    building = normalize(building)
+    unit = normalize(unit)
+    if not unit_exists(building, unit):
+        return error("unit not found", 404)
+
+    timestamp = now()
+    issue = {
+        "unit_key": unit_key(building, unit),
+        "id": str(uuid.uuid4()),
+        "building": building,
+        "unit": unit,
+        "description": str(description).strip(),
+        "status": OPEN,
         "renter_confirmed": False,
-        "pm_confirmed": False
-    })
-    print(f'"{new_issue}" added to open issues')
-
-def close_issue(building, unit, user_role):
-    if building == "none" and unit == "none":
-        print("No Buildings listed")
-        return
-    open_issues = buildings[building][unit]["open issues"]
-    if not open_issues:
-        print("No open issues for unit", unit)
-        return
-
-    print("Open issues")
-    print_open_issues(building, unit)
-    while True:
-        user_choice = input("Enter issue number to close, type 0 to cancel: ")
-        if user_choice == "0":
-            return
-        try:
-            index = int(user_choice) - 1
-            if 0 <= index <len(open_issues):
-                break
-            print("Number out of range, try again")
-        except ValueError:
-            print("Please enter numbers only")
-    issue = open_issues[index]
-
-    if user_role == "pm":
-        issue["pm_confirmed"] = True
-    elif user_role == "renter":
-        issue["renter_confirmed"] = True
-
-    if issue["pm_confirmed"] and issue["renter_confirmed"]:
-        open_issues.pop(index)
-        buildings[building][unit]["closed issues"].append(issue["issue"])
-        print(f'"{issue["issue"]}" confirmed by both parties, moved to closed issues')
-    else:
-        print(f'"{issue["issue"]}" marked resolved by {user_role}, waiting on the other party to confirm')
-        
-
-def get_building_name(user_role):
-    """prompts user to enter name of building to be added"""
-    if user_role == "renter":
-        return print("Sorry you do not have access to this feature")
-    else:
-        building_name = input("Enter building name: ")
-        unit_name = input("Enter unit name: ")
-        return building_name, unit_name
-
-def add_building(building_name, unit_name, user_role):
-    """adds user building to the building dict"""
-    if user_role == "renter":
-        return print("You do not have access to this feature")
-    if building_name == "none":
-        building_name, unit_name = get_building_name(user_role)
-    if building_name in buildings:
-        print("error: Building already exists")
-        print("Multiple Buildings can not have the same name")
-        view_buildings(user_role)
-    print(f'"{building_name}" "{unit_name}" "has been added"')
-    buildings[building_name] = {unit_name: {"open issues": [], "closed issues": []}}
-    return print("buildings updated")
-
-def add_unit(building_name, unit_name, user_role):
-    """Adds unit to existing building. add building will be called if no existing buildings"""
-    if user_role != "pm":
-        print("You do not have access to this feature")
-        return
-    if not buildings:
-        print("No buildings found, add building first")
-        return add_building(building_name, unit_name, user_role)
-    print("Building list:")
-    for items in buildings:
-        print(items)
-    print("Select building")
-    building_name = input("> ")
-    if building_name not in buildings:
-        print("Building not found, would you like the add this building? y/n")
-        user_select = input("> ")
-        user_select = user_select.lower()
-        if user_select == "y":
-            return add_building("none", "none", user_role)
-        else:
-            print("Type name again")
-            return add_unit("none", "none", user_role)
-    print(building_name, "type new unit name")
-    unit_name = input("> ")
-    if unit_name in buildings[building_name]:
-        print("Unit already exists")
-        return add_unit("non", "none", user_role)
-    buildings[building_name][unit_name] = {"open issues": [], "closed issues": []}
-    print(building_name," updated")
-    for items in buildings[building_name][unit_name]:
-        print(items)
-    return
-
-def view_buildings(user_role):
-    """Prints Building names, unit names and open/closed issues"""
-    if not buildings:
-        print("No buildings to display")
-        print("Add new buildings? y/n")
-        user_select = input("> ").lower()
-        if user_select == "y":
-            return add_building("none", "none", user_role)
-        else:
-            return
-    print("Building List:")
-    building_count = 0
-    for items in buildings:
-        building_count += 1
-        print(">",items)
-    if building_count > 1:
-        print("\nType building name to see options")
-        user_building = input("> ")
-        user_building = user_building.lower()
-        while user_building not in buildings:
-            print("Not found try again, 0 to exit")
-            user_building = input("> ")
-            user_building = user_building.lower()
-            if user_building == "0":
-                return
-    user_building = items
-    print(user_building, "Units:")
-    for items in buildings[user_building]:
-        print(">",items)
-    print("type unit name to see open/closed issues")
-    user_unit = input("> ").lower()
-    while user_unit not in buildings[user_building]:
-        print("Not found search again or type 0 to exit")
-        user_unit = input("> ").lower()
-        if user_unit == "0":
-            return
-        if user_unit in buildings[user_building]:
-            break
-    print_open_issues(user_building, user_unit)
-    print("==================")
-    print_closed_issues(user_building, user_unit)
+        "pm_confirmed": False,
+        "opened_by": role,
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+    issues_table.put_item(Item=issue)
+    return jsonify(issue), 201
 
 
-        
-def main():
-    """gets user role info and shows main options menue"""
-    user_role = "start"
-    print("""
-    log in as renter 1
-    log in as Property Manager 2
-    """)
-    while user_role != "renter" and user_role != "pm":
-        role_select = int(input("Enter Role > "))
-        if role_select == 1:
-            user_role = "renter"
-        if role_select == 2:
-            user_role = "pm"
-    user_selction = 99
-    while user_selction != 0:
-        print(
-        """make your selection
-        1: View issues
-        2: Open new issue
-        3: close issue
-        4: View buildings/units
-        5: Add new building
-        6: Add unit
-        0: Exit""")
-        try:
-            user_selction = int(input("> "))
-        except ValueError:
-            print("Please Enter Numbers Only")
-            continue
-        match user_selction:
-            case 1:
-                building, unit = get_unit(user_role)
-                print_unit_issues(building, unit)
-                pause = input("press enter to go to home screen or 0 to quit")
-                if pause == "0":
-                    print("Logging Off")
-                    return
-            case 2:
-                building, unit = get_unit(user_role)
-                add_issue(building, unit)
-            case 5:
-                building_name = "none"
-                unit_name = "none"
-                add_building(building_name, unit_name, user_role)
-            case 6:
-                add_unit("none", "none", user_role)
-            case 4:
-                view_buildings(user_role)
-                input("Press enter to view main menue")
-            case 3:
-                building, unit = get_unit(user_role)
-                close_issue(building, unit, user_role)
-                input("Press enter to view main menue")
-            case 9:
-                old_role = user_role
-                if user_role == "renter":
-                    user_role = "pm"
-                else:
-                    user_role = "renter"
-                print("role switched from ", old_role, "to", user_role)
-            case 0:
-                print("Logging Off")
-                return
+@app.route("/buildings/<building>/units/<unit>/issues/<issue_id>", methods=["GET"])
+def get_issue(building, unit, issue_id):
+    """Fetches one issue by id."""
+    _, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    building = normalize(building)
+    unit = normalize(unit)
+    response = issues_table.get_item(
+        Key={"unit_key": unit_key(building, unit), "id": issue_id}
+    )
+    if "Item" not in response:
+        return error("issue not found", 404)
+    return jsonify(response["Item"]), 200
+
+
+@app.route("/buildings/<building>/units/<unit>/issues/<issue_id>", methods=["PATCH"])
+def confirm_issue(building, unit, issue_id):
+    """Sets the caller's confirmation flag on an issue.
+
+    Body: {"confirmed": true} to mark resolved, {"confirmed": false} to mark it
+    still ongoing. The role in the header decides which flag is written, so a
+    renter can never mark for the property manager or the reverse. The issue
+    closes only when both flags are true, and clearing either one reopens it.
+    """
+    role, denied = require_role(PM, RENTER)
+    if denied:
+        return denied
+
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data.get("confirmed"), bool):
+        return error("body must include boolean 'confirmed'", 400)
+
+    building = normalize(building)
+    unit = normalize(unit)
+    key = {"unit_key": unit_key(building, unit), "id": issue_id}
+    response = issues_table.get_item(Key=key)
+    if "Item" not in response:
+        return error("issue not found", 404)
+
+    issue = response["Item"]
+    was_closed = issue.get("status") == CLOSED
+
+    issue["pm_confirmed" if role == PM else "renter_confirmed"] = data["confirmed"]
+    issue["status"] = (
+        CLOSED if issue["pm_confirmed"] and issue["renter_confirmed"] else OPEN
+    )
+    issue["updated_at"] = now()
+    issues_table.put_item(Item=issue)
+
+    archive_key = f"{issue['unit_key']}/{issue['id']}.json"
+    if issue["status"] == CLOSED:
+        s3.put_object(
+            Bucket=ARCHIVE_BUCKET,
+            Key=archive_key,
+            Body=json.dumps(issue),
+            ContentType="application/json",
+        )
+    elif was_closed:
+        # Reopened, so the archived snapshot is no longer accurate.
+        s3.delete_object(Bucket=ARCHIVE_BUCKET, Key=archive_key)
+
+    return jsonify(issue), 200
+
+
 if __name__ == "__main__":
-    main()
+    app.run(host="0.0.0.0", debug=True)
