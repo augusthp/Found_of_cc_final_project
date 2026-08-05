@@ -1,0 +1,57 @@
+# docker compose up
+#
+# Brings up three things in order:
+#   1. localstack  -- the AWS services, waited on via healthcheck
+#   2. terraform   -- runs once, creates the tables and bucket, exits
+#   3. api         -- starts only after terraform reports success
+#
+# Then, on the host:  python cli.py
+#
+# Inside this network the services reach LocalStack at http://localstack:4566,
+# not localhost -- each container has its own loopback. Port 4566 is still
+# published so the AWS CLI on your machine works too.
+
+services:
+  localstack:
+    image: localstack/localstack:4.4.0
+    ports:
+      - "4566:4566"
+    environment:
+      # Only the two services this project uses, which cuts startup time.
+      SERVICES: dynamodb,s3
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  terraform:
+    image: hashicorp/terraform:1.15
+    working_dir: /infra
+    volumes:
+      - ./terraform:/infra
+    environment:
+      TF_VAR_localstack_endpoint: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: /bin/sh
+    command: -c "terraform init -input=false && terraform apply -auto-approve -input=false"
+    depends_on:
+      localstack:
+        condition: service_healthy
+
+  api:
+    build: .
+    ports:
+      # Change to "5001:5000" if macOS AirPlay Receiver already holds port 5000.
+      - "5000:5000"
+    environment:
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on:
+      terraform:
+        condition: service_completed_successfully
