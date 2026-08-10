@@ -79,3 +79,25 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+      # Runs even when an earlier step failed -- a notification that only fires
+      # on success is not much of a notification.
+      - name: Notify Slack
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "SLACK_WEBHOOK_URL not set, skipping notification"
+            exit 0
+          fi
+
+          if [ "$STATUS" = "success" ]; then ICON=":white_check_mark:"; else ICON=":x:"; fi
+          TEXT="$ICON tests $STATUS on \`${GITHUB_REF_NAME}\` by ${GITHUB_ACTOR} — <${RUN_URL}|view run>"
+
+          # jq builds the JSON so a commit message containing quotes cannot
+          # break the payload.
+          jq -n --arg text "$TEXT" '{text: $text}' \
+            | curl -sf -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"
