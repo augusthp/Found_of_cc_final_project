@@ -1,0 +1,81 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+
+    # LocalStack runs alongside the job and is reachable on 127.0.0.1:4566.
+    # Pinned to 4.4.0 because images from 2026.3.0 onward require a
+    # LOCALSTACK_AUTH_TOKEN, which would mean storing a secret just to run tests.
+    services:
+      localstack:
+        image: localstack/localstack:4.4.0
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: dynamodb,s3
+        options: >-
+          --health-cmd "curl -sf http://localhost:4566/_localstack/health"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 15s
+
+    env:
+      # 127.0.0.1 rather than localhost: Go and some Python resolvers prefer
+      # the IPv6 ::1, which the published port does not listen on.
+      LOCALSTACK_ENDPOINT: http://127.0.0.1:4566
+      TF_VAR_localstack_endpoint: http://127.0.0.1:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.4
+          terraform_wrapper: false
+
+      - name: Wait for LocalStack
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4566/_localstack/health >/dev/null; then
+              echo "LocalStack is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "LocalStack never became ready"
+          exit 1
+
+      - name: Provision resources with Terraform
+        working-directory: terraform
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -input=false
+
+      - name: Show what was created
+        run: |
+          aws --endpoint-url=http://127.0.0.1:4566 dynamodb list-tables
+          aws --endpoint-url=http://127.0.0.1:4566 s3 ls
+
+      - name: Run tests
+        run: pytest -v
