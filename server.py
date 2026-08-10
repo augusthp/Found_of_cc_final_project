@@ -2,7 +2,7 @@
 
 A text-only service that lets renters open maintenance issues and lets renters
 and property managers each confirm that an issue is resolved. An issue is only
-moved to "closed" once BOTH parties have confirmed it.
+moved to "closed" once both parties have confirmed it.
 
 Storage:
   - DynamoDB table "units"  -- the buildings/units that exist
