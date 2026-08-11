@@ -95,7 +95,7 @@ curl -X PATCH localhost:5000/buildings/breakwater/units/100/issues/$ID \
   -H "X-User-Role: renter" -H "Content-Type: application/json" \
   -d '{"confirmed": true}'
 ```
-
+"The POST returns the new issue's id, use it in the PATCH URL."
 
 ## Running without Docker
 

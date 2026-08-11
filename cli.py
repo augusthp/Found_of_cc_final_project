@@ -222,7 +222,7 @@ def view_buildings(role):
 
 def add_building(role):
     if role == "renter":
-        print("Role" , role, "can perform this action")
+        print("Role" , role, "can't perform this action")
         return
     name = ask("Enter building name: ").strip()
     unit = ask("Enter first unit name: ").strip()
