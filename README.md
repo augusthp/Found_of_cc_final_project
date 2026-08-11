@@ -55,7 +55,10 @@ Github actions was set up to automatically run these tests as well as push the r
                     role travels in              provisioned by
                     X-User-Role header           terraform/
 ```
- 
+
+## Architecture Diagram (also in slides)
+
+![architecture](archdiagram.png)
 ## API reference
  
 Every endpoint except `/health` requires an `X-User-Role` header set to `pm` or
@@ -119,9 +122,7 @@ python server.py
 python cli.py
 ```
 
-`terraform apply` has to run each session because the LocalStack container is
-started with `--rm` and loses its data when it stops. Terraform refreshes state,
-sees the resources are gone, and recreates them.
+terraform apply has to run each session because docker compose down removes the containers and their data. Terraform refreshes state, sees the resources are gone, and recreates them.
 
 
 ## Design Decisions 
