@@ -8,7 +8,7 @@ be up and `terraform apply` must have created the resources before running:
     source .env.local
     pytest
 
-Every test starts from empty tables -- see the clean_resources fixture -- so
+Every test starts from empty tables beacause of the clean_resources fixture so
 they can run in any order and none depends on another's leftovers.
 """
 
@@ -123,7 +123,7 @@ def test_duplicate_building_rejected(client, unit):
         "/buildings", headers=PM, json={"building": "breakwater", "unit": "999"}
     )
     assert response.status_code == 409
-    # The rejected unit must not have been created as a side effect.
+    #The rejected unit should not be created
     assert client.get("/buildings/breakwater/units", headers=PM).get_json() == ["100"]
 
 
